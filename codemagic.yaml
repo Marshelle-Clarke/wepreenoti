@@ -1,0 +1,493 @@
+workflows:
+  wepree-ios:
+    name: Wepree iOS Simulator Build
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+
+
+    environment:
+      flutter: stable
+      xcode: 27.2
+      cocoapods: default
+      groups:
+        - wepree-secrets
+
+    scripts:
+      - name: Confirm active workflow
+        script: |
+          set -e
+          echo "CONFIG CHECK: WEPREE_IOS_SIMULATOR_V4_FLUTTER_BUILD"
+          echo "Commit: ${CM_COMMIT:-unknown}"
+          echo "Branch: ${CM_BRANCH:-unknown}"
+          echo "Build directory: ${CM_BUILD_DIR:-unknown}"
+          pwd
+
+      - name: Get Flutter dependencies
+        script: |
+          set -e
+          flutter pub get
+
+      - name: Create environment file
+        script: |
+          set -e
+
+          : "${CLOUDINARY_CLOUD_NAME:?Missing CLOUDINARY_CLOUD_NAME in Codemagic}"
+          : "${AGORA_APP_ID:?Missing AGORA_APP_ID in Codemagic}"
+
+          printf '%s\n' \
+            "CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME}" \
+            "AGORA_APP_ID=${AGORA_APP_ID}" \
+            > .env
+
+          echo ".env created successfully"
+
+      - name: Check iOS project
+        script: |
+          set -e
+
+          test -f ios/Podfile
+          test -f ios/Runner.xcodeproj/project.pbxproj
+
+          echo "Podfile found"
+          echo "Xcode project found"
+
+          flutter doctor -v
+
+      - name: Install CocoaPods
+        script: |
+          set -e
+
+          flutter pub get
+
+          echo "===== Flutter plugin metadata ====="
+          grep -in -C 3 "agora_rtc_engine" .flutter-plugins-dependencies || true
+
+          echo "===== iOS Podfile before installation ====="
+          cat ios/Podfile
+
+          cd ios
+
+          echo "===== Install pods ====="
+          pod install --repo-update --verbose
+
+          cd ..
+
+          echo "===== Check generated files ====="
+          ls -la ios/Podfile.lock ios/Pods/Manifest.lock || true
+
+          echo "===== Check Agora in lockfile ====="
+          grep -in -C 3 "agora" ios/Podfile.lock || true
+
+          echo "===== Check Agora in installed pods ====="
+          find ios/Pods -iname '*agora*' -print || true
+
+          echo "===== Check Flutter plugin symlink ====="
+          ls -la ios/.symlinks/plugins/agora_rtc_engine || true
+
+          echo "CocoaPods installation completed"
+
+      - name: Diagnose Agora iOS integration
+        script: |
+          set -e
+
+          echo "===== Flutter version ====="
+          flutter --version
+
+          echo "===== Agora package metadata ====="
+          grep -n -A 25 -B 5 "agora_rtc_engine" .flutter-plugins-dependencies || true
+
+          echo "===== Agora iOS directory ====="
+          ls -la "$HOME/.pub-cache/hosted/pub.dev/agora_rtc_engine-6.6.4/ios" || true
+
+          echo "===== Agora podspec files ====="
+          find "$HOME/.pub-cache/hosted/pub.dev/agora_rtc_engine-6.6.4" \
+            -maxdepth 4 -name '*.podspec' -print || true
+
+          echo "===== Swift package files ====="
+          find ios -type f \
+            \( -name 'Package.swift' -o -name 'Package.resolved' \) \
+            -print 2>/dev/null || true
+
+          echo "===== Agora Xcode references ====="
+          grep -RniE \
+            'agora_rtc_engine|iris_method_channel|FlutterGeneratedPluginSwiftPackage' \
+            ios/Runner.xcodeproj ios/Flutter \
+            --include='*.pbxproj' \
+            --include='*.swift' \
+            --include='*.xcconfig' \
+            2>/dev/null || true
+
+          echo "===== CocoaPods lockfile ====="
+          cat ios/Podfile.lock
+
+          echo "===== Installed Agora pods ====="
+          find ios/Pods -maxdepth 3 -iname '*agora*' -print 2>/dev/null || true
+
+      - name: Verify Xcode simulator destination
+        script: |
+          set -e
+
+          xcodebuild -version
+
+          xcodebuild \
+            -showdestinations \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner
+
+      - name: Build Wepree for iOS Simulator
+        script: |
+          set -e
+
+          echo "===== Build Wepree for iOS Simulator ====="
+          flutter build ios --simulator --debug --no-codesign
+
+          echo "===== Verify simulator app ====="
+          APP_PATH="build/ios/iphonesimulator/Runner.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Runner.app was not found at $APP_PATH"
+            find build/ios -maxdepth 6 -name Runner.app -print || true
+            exit 1
+          fi
+
+          test -f "$APP_PATH/Info.plist"
+
+          echo "Simulator app created at $APP_PATH"
+
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleIdentifier" \
+            "$APP_PATH/Info.plist"
+
+      - name: Package simulator app
+        script: |
+          set -e
+
+          APP_PATH="build/ios/iphonesimulator/Runner.app"
+
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+
+          test -d "$APP_PATH"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP_PATH" \
+            "$CM_BUILD_DIR/artifacts/Wepree-iOS-Simulator.zip"
+
+          test -f "$CM_BUILD_DIR/artifacts/Wepree-iOS-Simulator.zip"
+
+          echo "Simulator artifact packaged successfully"
+          ls -lh "$CM_BUILD_DIR/artifacts/Wepree-iOS-Simulator.zip"
+
+    artifacts:
+      - artifacts/Wepree-iOS-Simulator.zip
+      - build/ios/iphonesimulator/Runner.app
+      - /tmp/xcodebuild_logs/*.log
+
+
+  # ============================================
+  # SIGNED IPHONE BUILD FOR APPLE TESTFLIGHT
+  # ============================================
+
+  wepree-testflight:
+    name: We Pree TestFlight Build
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+
+    integrations:
+      app_store_connect: Codemagic
+
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+
+      vars:
+        APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS: "--use-old-altool"
+
+      groups:
+        - wepree-secrets
+
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.example.yPreeBeta3
+
+    scripts:
+      - name: Verify App Store upload workaround
+        script: |
+          set -eu
+          echo "===== APP STORE UPLOAD DIAGNOSTICS ====="
+          echo "Commit: ${CM_COMMIT:-unknown}"
+          echo "Branch: ${CM_BRANCH:-unknown}"
+          echo "Xcode version:"
+          xcodebuild -version
+          echo "altool arguments: ${APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS:-NOT SET}"
+          if [ "${APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS:-}" != "--use-old-altool" ]; then
+            echo "ERROR: Legacy altool workaround not active"
+            exit 1
+          fi
+          echo "PASS: Legacy altool workaround is configured"
+
+      - name: Confirm TestFlight workflow
+        script: |
+          set -e
+
+          echo "WEPREE TESTFLIGHT RELEASE BUILD"
+          echo "Commit: ${CM_COMMIT:-unknown}"
+          echo "Branch: ${CM_BRANCH:-unknown}"
+
+          flutter --version
+          xcodebuild -version
+
+          test -f ios/Podfile
+          test -f ios/Runner.xcodeproj/project.pbxproj
+
+          echo "iOS project verified"
+
+      - name: Get Flutter dependencies
+        script: |
+          set -e
+          flutter pub get
+
+      - name: Create environment file
+        script: |
+          set -e
+
+          : "${CLOUDINARY_CLOUD_NAME:?Missing CLOUDINARY_CLOUD_NAME in Codemagic}"
+          : "${AGORA_APP_ID:?Missing AGORA_APP_ID in Codemagic}"
+
+          printf '%s\n' \
+            "CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME}" \
+            "AGORA_APP_ID=${AGORA_APP_ID}" \
+            > .env
+
+          echo "Environment file created"
+
+      - name: Install CocoaPods
+        script: |
+          set -e
+
+          cd ios
+
+          pod install --repo-update
+
+          cd ..
+
+          test -f ios/Podfile.lock
+
+          echo "CocoaPods installation completed"
+
+          echo "===== Agora dependencies ====="
+          grep -in -C 3 "agora" ios/Podfile.lock || true
+
+      - name: Verify iOS bundle identifier
+        script: |
+          set -e
+
+          echo "Checking iOS bundle identifiers"
+
+          grep "PRODUCT_BUNDLE_IDENTIFIER" \
+            ios/Runner.xcodeproj/project.pbxproj || true
+
+          DETECTED_BUNDLE_ID="$(xcode-project detect-bundle-id)"
+
+          echo "Detected bundle ID: $DETECTED_BUNDLE_ID"
+
+          if [ "$DETECTED_BUNDLE_ID" != "com.example.yPreeBeta3" ]; then
+            echo "ERROR: iOS bundle identifier mismatch"
+            exit 1
+          fi
+
+          echo "Bundle identifier verified"
+
+      - name: Configure Apple code signing
+        script: |
+          set -e
+
+          echo "Configuring Apple App Store signing"
+
+          xcode-project use-profiles
+
+          test -f /Users/builder/export_options.plist
+
+          echo "Apple code signing configured"
+          echo "===== Runner Release signing settings ====="
+          xcodebuild -showBuildSettings -workspace ios/Runner.xcworkspace \
+            -scheme Runner -configuration Release | grep -E 'CODE_SIGN_ENTITLEMENTS|PRODUCT_BUNDLE_IDENTIFIER|PROVISIONING_PROFILE_SPECIFIER' || true
+          plutil -lint ios/Runner/Info.plist ios/Runner/Runner.entitlements
+
+      - name: Verify Firebase iOS plist and Xcode resources
+        script: |
+          set -e
+          FILE="ios/Runner/GoogleService-Info.plist"
+          PROJECT="ios/Runner.xcodeproj/project.pbxproj"
+          test -f "$FILE" || { echo "ERROR: GoogleService-Info.plist absent from Codemagic checkout"; exit 1; }
+          plutil -lint "$FILE"
+          BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :BUNDLE_ID' "$FILE")
+          FIREBASE_PROJECT=$(/usr/libexec/PlistBuddy -c 'Print :PROJECT_ID' "$FILE")
+          echo "Firebase bundle ID: $BUNDLE"
+          echo "Firebase project ID: $FIREBASE_PROJECT"
+          test "$BUNDLE" = "com.example.yPreeBeta3" || { echo "ERROR: Wrong Firebase bundle ID"; exit 1; }
+          test "$FIREBASE_PROJECT" = "ypree3-606c1" || { echo "ERROR: Wrong Firebase project"; exit 1; }
+          grep -q 'GoogleService-Info.plist in Resources' "$PROJECT" || { echo "ERROR: Firebase plist not referenced as a Runner resource"; exit 1; }
+          echo "PASS: Firebase iOS config available before build"
+
+      - name: Build signed TestFlight IPA
+        script: |
+          set -e
+
+          echo "Building We Pree for TestFlight"
+
+          flutter build ipa --release \
+            --build-number="$PROJECT_BUILD_NUMBER" \
+            --export-options-plist=/Users/builder/export_options.plist
+
+          echo "===== Verify IPA ====="
+
+          ls -lh build/ios/ipa/
+
+          if ! find build/ios/ipa -maxdepth 1 \
+            -name '*.ipa' -print -quit | grep -q .; then
+            echo "ERROR: Signed IPA not found"
+            exit 1
+          fi
+
+          echo "Signed IPA created successfully"
+
+
+      - name: Diagnose signed IPA and Firebase APNs setup
+        script: |
+          set -eu
+
+          EXPECTED_BUNDLE="com.example.yPreeBeta3"
+          EXPECTED_PROJECT="ypree3-606c1"
+          REPORT="$CM_BUILD_DIR/apns-diagnostics.txt"
+          mkdir -p "$(dirname "$REPORT")"
+          exec > >(tee "$REPORT") 2>&1
+
+          echo "===== WE PREE iOS APNs DIAGNOSTICS ====="
+          IPA=$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)
+          if [ -z "$IPA" ]; then
+            echo "ERROR: IPA not found"
+            exit 1
+          fi
+
+          CHECK_DIR=$(mktemp -d)
+          trap 'rm -rf "$CHECK_DIR"' EXIT
+          unzip -q "$IPA" -d "$CHECK_DIR"
+          APP=$(find "$CHECK_DIR/Payload" -maxdepth 1 -name '*.app' -print -quit)
+          if [ -z "$APP" ]; then
+            echo "ERROR: App bundle missing from IPA"
+            exit 1
+          fi
+
+          INFO="$APP/Info.plist"
+          ENT="$CHECK_DIR/entitlements.plist"
+          PROFILE="$CHECK_DIR/profile.plist"
+          PLIST=/usr/libexec/PlistBuddy
+          codesign -d --entitlements :- "$APP" > "$ENT" 2>/dev/null
+
+          echo "===== Signed app ====="
+          APP_BUNDLE=$($PLIST -c 'Print :CFBundleIdentifier' "$INFO")
+          APP_APNS=$($PLIST -c 'Print :aps-environment' "$ENT" 2>/dev/null || true)
+          APP_ID=$($PLIST -c 'Print :application-identifier' "$ENT" 2>/dev/null || true)
+          echo "Bundle ID: $APP_BUNDLE"
+          echo "Application ID: $APP_ID"
+          echo "APNs entitlement: ${APP_APNS:-MISSING}"
+          [ "$APP_BUNDLE" = "$EXPECTED_BUNDLE" ] || { echo "ERROR: IPA bundle ID mismatch"; exit 1; }
+          [ "$APP_APNS" = production ] || { echo "ERROR: Missing production APNs entitlement"; exit 1; }
+
+          echo "===== Provisioning profile ====="
+          test -f "$APP/embedded.mobileprovision" || { echo "ERROR: Embedded profile missing"; exit 1; }
+          security cms -D -i "$APP/embedded.mobileprovision" > "$PROFILE"
+          PROFILE_APNS=$($PLIST -c 'Print :Entitlements:aps-environment' "$PROFILE" 2>/dev/null || true)
+          PROFILE_APP_ID=$($PLIST -c 'Print :Entitlements:application-identifier' "$PROFILE" 2>/dev/null || true)
+          PROFILE_EXPIRY=$($PLIST -c 'Print :ExpirationDate' "$PROFILE" 2>/dev/null || true)
+          echo "Profile APNs: ${PROFILE_APNS:-MISSING}"
+          echo "Profile App ID: ${PROFILE_APP_ID:-MISSING}"
+          echo "Profile expires: ${PROFILE_EXPIRY:-UNKNOWN}"
+          [ "$PROFILE_APNS" = production ] || { echo "ERROR: Profile is not production APNs"; exit 1; }
+          [ "$PROFILE_APP_ID" = "$APP_ID" ] || { echo "ERROR: Signed app/profile application identifiers differ"; exit 1; }
+
+          echo "===== Universal Links / Associated Domains ====="
+          python3 - "$ENT" "$PROFILE" "$INFO" <<'PYCODE'
+          import plistlib
+          import sys
+
+          def load(path):
+              with open(path, "rb") as f:
+                  return plistlib.load(f)
+
+          signed = load(sys.argv[1])
+          profile = load(sys.argv[2]).get("Entitlements", {})
+          info = load(sys.argv[3])
+          key = "com.apple.developer.associated-domains"
+          expected = "applinks:wepreenoti.onrender.com"
+          domains = signed.get(key, [])
+          allowed = profile.get(key, [])
+          print("Signed Associated Domains:", domains or "MISSING")
+          print("Profile Associated Domains:", allowed or "MISSING")
+          print("FlutterDeepLinkingEnabled:", info.get("FlutterDeepLinkingEnabled", "MISSING"))
+          errors = []
+          if not isinstance(domains, list) or expected not in domains:
+              errors.append("Signed IPA lacks the expected Associated Domains entry. Check Runner target CODE_SIGN_ENTITLEMENTS and signing configuration.")
+          # Apple may encode wildcard authorization as a string or an array.
+          allowed_domains = [allowed] if isinstance(allowed, str) else allowed
+          if not isinstance(allowed_domains, list) or not any(
+              item in ("*", expected) for item in allowed_domains
+          ):
+              errors.append("Provisioning profile does not show the expected domain or wildcard authorization. Check Apple capability and selected profile.")
+          if info.get("FlutterDeepLinkingEnabled") is not False:
+              errors.append("FlutterDeepLinkingEnabled must be false when using app_links.")
+          for error in errors:
+              print("ERROR:", error)
+          if errors:
+              sys.exit(1)
+          print("PASS: Universal Links signing and app configuration checks passed")
+          PYCODE
+
+          echo "===== Firebase plist bundled in IPA ====="
+          FIREBASE="$APP/GoogleService-Info.plist"
+          test -f "$FIREBASE" || { echo "ERROR: GoogleService-Info.plist missing from app"; exit 1; }
+          FIREBASE_BUNDLE=$($PLIST -c 'Print :BUNDLE_ID' "$FIREBASE" 2>/dev/null || true)
+          FIREBASE_PROJECT=$($PLIST -c 'Print :PROJECT_ID' "$FIREBASE" 2>/dev/null || true)
+          echo "Firebase bundle ID: ${FIREBASE_BUNDLE:-MISSING}"
+          echo "Firebase project ID: ${FIREBASE_PROJECT:-MISSING}"
+          [ "$FIREBASE_BUNDLE" = "$EXPECTED_BUNDLE" ] || { echo "ERROR: Firebase bundle mismatch"; exit 1; }
+          [ "$FIREBASE_PROJECT" = "$EXPECTED_PROJECT" ] || { echo "ERROR: Firebase project mismatch"; exit 1; }
+
+          echo "===== Messaging delegate and background modes ====="
+          PROXY=$($PLIST -c 'Print :FirebaseAppDelegateProxyEnabled' "$INFO" 2>/dev/null || true)
+          if [ -z "$PROXY" ]; then
+            echo "FirebaseAppDelegateProxyEnabled: absent (default YES)"
+          else
+            echo "FirebaseAppDelegateProxyEnabled: $PROXY"
+          fi
+          if [ "$PROXY" = false ] || [ "$PROXY" = NO ]; then
+            echo "WARNING: Firebase delegate proxy is off; manual APNs-to-FCM wiring is required"
+          fi
+          if $PLIST -c 'Print :UIBackgroundModes' "$INFO" >/dev/null 2>&1; then
+            echo "Background modes configured (not required to obtain APNs token)"
+          else
+            echo "Background modes not configured (not an APNs-token failure by itself)"
+          fi
+          if grep -q 'registerForRemoteNotifications' ios/Runner/AppDelegate.swift 2>/dev/null; then
+            echo "AppDelegate includes explicit registerForRemoteNotifications call"
+          else
+            echo "No explicit registerForRemoteNotifications in AppDelegate; check Flutter/Firebase registration at runtime"
+          fi
+
+          echo "===== Code signature ====="
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "SUCCESS: Signed IPA bundle, provisioning, Firebase plist and signature checks passed"
+          echo "NOTE: Only on-device logs can prove that iOS actually issued an APNs token"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - build/ios/archive/*.xcarchive
+      - /tmp/xcodebuild_logs/*.log
+      - apns-diagnostics.txt
+
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: false
+        submit_to_app_store: false
